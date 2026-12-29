@@ -8,6 +8,7 @@
 #include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlQuery>
 #include <QtSql/QSqlError>
+#include <QtSql/QSqlDriver>
 #include <QtCore/QVariant>
 #include <QtCore/QDateTime>
 #include <QtSql/QSqlRecord>
@@ -189,31 +190,24 @@ public:
 		m_ss.clear();
 		m_lastError.clear();
 		m_quoteNext = false;
+		m_values.clear();
 	}
 
 private:
 	void append(const std::string &s)
 	{
 		if (m_quoteNext) {
-			m_ss << '\'' << escape(s) << '\'';
+			m_ss << "@pokerth_quote_" << m_values.size();
+			m_values.emplace_back(QString::fromStdString(s));
 			m_quoteNext = false;
 		} else {
 			m_ss << s;
 		}
 	}
-	std::string escape(const std::string &in) const
-	{
-		std::string out;
-		out.reserve(in.size()*2);
-		for (char c : in) {
-			if (c == '\'' || c == '\\') out.push_back('\\');
-			out.push_back(c);
-		}
-		return out;
-	}
 
 	Connection *m_conn;
 	std::ostringstream m_ss;
+	std::vector<QVariant> m_values;
 	bool m_quoteNext = false;
 	std::string m_lastError;
 };
@@ -292,7 +286,8 @@ public:
 		}
 	}
 
-	bool execSQL(const std::string &sql, std::string &errorOut, StoreQueryResult *out = nullptr)
+	bool execSQL(const std::string &sql, const std::vector<QVariant> &values,
+				 std::string &errorOut, StoreQueryResult *out = nullptr)
 	{
 		std::lock_guard<std::mutex> l(m_mutex);
 		if (!m_db.isValid() || !m_db.isOpen()) {
@@ -301,7 +296,29 @@ public:
 			return false;
 		}
 		QSqlQuery q(m_db);
-		bool ok = q.exec(QString::fromStdString(sql));
+		bool ok = true;
+		if (!values.empty()) {
+			// Bind values separately so SQL modes cannot change their quoting.
+			// User variables also support PREPARE ... FROM on servers that
+			// cannot prepare that statement natively.
+			if (!m_db.driver()->hasFeature(QSqlDriver::PreparedQueries)) {
+				errorOut = "Native prepared queries are required for SQL values";
+				return false;
+			}
+			QString assign = "SET ";
+			for (size_t i = 0; i < values.size(); ++i) {
+				if (i) assign += ", ";
+				assign += QString("@pokerth_quote_%1 = ?").arg(qulonglong(i));
+			}
+			ok = q.prepare(assign);
+			if (ok) {
+				for (const QVariant &value : values)
+					q.addBindValue(value);
+				ok = q.exec();
+			}
+		}
+		if (ok)
+			ok = q.exec(QString::fromStdString(sql));
 		if (!ok) {
 			QSqlError err = q.lastError();
 			errorOut = err.text().toStdString();
@@ -361,7 +378,7 @@ inline bool Query::exec()
 		m_lastError = "No connection";
 		return false;
 	}
-	bool ok = m_conn->execSQL(sql, m_lastError, nullptr);
+	bool ok = m_conn->execSQL(sql, m_values, m_lastError, nullptr);
 	return ok;
 }
 
@@ -374,7 +391,7 @@ inline StoreQueryResult Query::store()
 		m_lastError = "No connection";
 		return r;
 	}
-	if (!m_conn->execSQL(sql, m_lastError, &r)) {
+	if (!m_conn->execSQL(sql, m_values, m_lastError, &r)) {
 		r.setValid(false);
 	}
 	return r;
